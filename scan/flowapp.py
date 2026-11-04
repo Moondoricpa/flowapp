@@ -99,14 +99,14 @@ def _P(tf: str | None = None) -> dict:
 _UPDATE = {"running": False, "log": "", "done": False, "steps": [], "t0": None, "t1": None}
 _UPDATE_LOCK = threading.Lock()
 # 「최신 데이터 받기」의 단계 — 화면에 '무엇을 어디서 받는지 · 얼마나 걸리는지'를 단계마다 보인다(사용자 요청 2026-10-06).
-# 순서는 시작 순서. ①과 ②는 동시에 돈다(네이버와 키움은 한도가 따로). 수급(⑤)은 5분봉(②)과 같은 키움 키 한도를 쓰므로 그 뒤.
+# ①·②·⑤·⑥ 은 동시에 돈다 — 네이버와 키움은 따로이고, 키움 한도는 API 종류별이다(2026-11-04 실측, update_data_async). ③·④ 는 ① 뒤, ⑦ 은 맨 뒤.
 UPDATE_STEPS = (
     ("price", "① 시세", "네이버 일봉(시가·고가·저가·종가·거래량) · 전 종목 증분, 최근 10일은 수정주가 대조"),
-    ("min5", "② 5분봉", "키움 분봉차트(ka10080) 5분봉 · 60분봉 검색용 · ①과 동시에"),
+    ("min5", "② 5분봉", "키움 분봉차트(ka10080) 5분봉 · 60분봉 검색용 · ①·⑤·⑥과 동시에"),
     ("marcap", "③ 시총", "KRX 일별 시가총액·거래대금(marcap, GitHub) · 올해 파일 한 개"),
     ("themes", "④ 테마", "네이버 증권 테마 분류 · 264개 테마 × 소속 종목"),
-    ("flow", "⑤ 수급", "키움 투자자별 순매수(ka10059) · 개인·외국인·기관 등 · ② 가 끝난 뒤(같은 키움 한도)"),
-    ("amount", "⑥ 거래대금", "키움 일봉차트(ka10081) 실제 거래대금 · 종목당 1쪽(≈600일) · 차트 「거래대금(억)」이 이 값을 쓴다 · ⑤ 다음(같은 키움 한도)"),
+    ("flow", "⑤ 수급", "키움 투자자별 순매수(ka10059) · 개인·외국인·기관 등 · ①·②·⑥과 동시에"),
+    ("amount", "⑥ 거래대금", "키움 일봉차트(ka10081) 실제 거래대금 · 종목당 1쪽(≈600일) · 차트 「거래대금(억)」이 이 값을 쓴다 · ①·②·⑤와 동시에"),
     ("panel", "⑦ 지표", "일봉·주봉·60분봉 패널 다시 계산 · 봉 단위마다 종목 병렬, 봉 단위는 차례로(메모리)"),
 )
 KIWOOM_PACE = "0.1"   # 키움 요청 간격(초). flow.py 실측표: 0.143 → 6.6종목/초, 0.1 → 7.9종목/초(429 7%, 짧게 재시도) — 더 당겨도 안 빨라진다
@@ -538,11 +538,13 @@ def update_summary(log_text: str) -> str:
             cur = "수급"
         elif ln.startswith("■ 5분봉"):
             cur = "5분봉"
+        elif ln.startswith("■ 거래대금"):
+            cur = "거래대금"
         elif ln.startswith("■ 증분 대상") or ln.startswith("■ 백필"):
             cur = "시세"
         elif ln.startswith("■ 완료"):
             got.setdefault(cur, ln.lstrip("■ ").removeprefix("완료 "))
-    out = [f"{k} {got[k]}" for k in ("시세", "수급", "5분봉") if k in got]
+    out = [f"{k} {got[k]}" for k in ("시세", "수급", "5분봉", "거래대금") if k in got]
     uni = [ln.strip() for ln in log_text.splitlines() if ln.strip().startswith("유니버스 ")]
     if uni:
         out.append(uni[-1])
@@ -591,9 +593,33 @@ def try_lock(f) -> bool:
         return False
 
 
+def probe_trading_day(cutoff: date, timeout: float = 15) -> str | None:
+    """cutoff 이하 마지막 영업일(YYYY-MM-DD)을 시세 수집을 기다리지 않고 삼성전자 봉 한 번으로 알아낸다. 실패·시간 초과면 None."""
+    box: dict = {}
+
+    def _go():
+        try:
+            import warnings
+            warnings.filterwarnings("ignore")
+            import FinanceDataReader as fdr                     # noqa: PLC0415
+            import pandas as pd                                 # noqa: PLC0415
+            d = fdr.DataReader("005930", (cutoff - timedelta(days=14)).isoformat())
+            d = d[(d.index <= pd.Timestamp(cutoff)) & (d.Volume > 0)]
+            box["day"] = d.index.max().date().isoformat() if len(d) else None
+        except Exception:                                        # noqa: BLE001 — 못 찾으면 시세가 끝난 뒤 저장소에서 찾는다
+            pass
+
+    th = threading.Thread(target=_go, daemon=True)
+    th.start()
+    th.join(timeout)
+    return box.get("day")
+
+
 def update_data_async():
-    """시세(네이버)와 5분봉(키움)을 동시에 → 시총·테마 → 수급(키움) → 지표 패널. 장중이면 전 영업일까지만. flock 으로 중복 차단.
-    키움 두 단계는 같은 키 한도를 쓰므로 차례로(한도 ≈8건/초, 동시에 쏴도 안 빨라진다 — flow.py 실측표)."""
+    """① 시세(네이버, 끝나면 ③ 시총 → ④ 테마)와 키움 세 단계(② 5분봉 · ⑤ 수급 · ⑥ 거래대금)를 **전부 동시에** → ⑦ 지표 패널.
+    장중이면 전 영업일까지만. flock 으로 중복 차단.
+    키움 한도는 API 종류별이다(2026-11-04 실측: ka10059·ka10080·ka10081 을 동시에 쏴도 각각 ≈8건/초, 합계 ≈24건/초).
+    차례로 돌리면 13분, 동시에 돌리면 가장 긴 단계의 5.4분. 네이버 쪽 동시 요청은 늘리지 않았다."""
     _steps_reset()
     with _UPDATE_LOCK:
         _UPDATE["running"] = True
@@ -610,31 +636,85 @@ def update_data_async():
         t = time.time()
         bin_dir = Path(__file__).resolve().parent.parent / "bin"
         cutoff = data_cutoff()
-        rc5 = {"rc": None}
         kiwoom_ok = not appsettings.enabled() or appsettings.kiwoom_ready()     # 배포판에서 키를 아직 안 넣었으면 키움 단계는 건너뛴다
         no_key = "키움 키 없음 — 「설정」에서 넣으세요"
+        day_of_price = lambda: last_trading_day(core.META / "state.json", cutoff)   # noqa: E731
+        price_done = threading.Event()
+        kw = {"flow": None if kiwoom_ok else 0, "flow_day": None}   # 수급 결과(None = 못 끝냄) · 수급이 쓴 기준일
+        threads: list[threading.Thread] = []
         with UPDATE_LOG.open('w') as logf:
             logf.write(f"업데이트 시작 {datetime.now():%Y-%m-%d %H:%M:%S} · 기준일 {cutoff} · 키움 간격 {KIWOOM_PACE}초\n"); logf.flush()
-            # ② 5분봉 — 네이버 시세와 동시에(키움 쪽은 비어 있다). 실패해도 시세·수급 결과는 유효.
+
+            def _spawn(fn):
+                th = threading.Thread(target=fn, daemon=True)
+                th.start()
+                threads.append(th)
+
+            def _warn(msg):
+                with _LOG_LOCK:
+                    logf.write(msg + "\n"); logf.flush()
+
+            # ⑥ 거래대금 범위는 시세 파일이 바뀌기 전에 정한다 — 유동 종목(20일 거래대금 ≥ 기본 하한)만, 2,556→약 1,200종목(2026-10-07)
+            amount_extra: list[str] = []
+            if kiwoom_ok and (bin_dir / "amount.py").exists():
+                liq_file = STATE_DIR / ".amount_codes"
+                try:
+                    liq_file.write_text("\n".join(liquid_codes()), encoding="utf-8")
+                    amount_extra = ["--only-file", str(liq_file)]
+                except Exception as e:                           # noqa: BLE001 — 못 만들면 전 종목
+                    _warn(f"⚠ 유동 종목 목록 실패({repr(e)[:50]}) — 전 종목으로")
+
+            # ② 5분봉 — 실패해도 시세·수급 결과는 유효
             if not kiwoom_ok:
-                th5 = None
                 _step_set("min5", "건너뜀", no_key)
             elif (bin_dir / "min5.py").exists():
                 def _min5():
-                    rc5["rc"] = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "min5.py"), "--sleep", KIWOOM_PACE, "update"], "min5", logf)
-                th5 = threading.Thread(target=_min5, daemon=True)
-                th5.start()
+                    rc5 = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "min5.py"), "--sleep", KIWOOM_PACE, "update"], "min5", logf)
+                    if rc5 != 0:
+                        _warn(f"⚠ 5분봉 갱신 실패(exit {rc5}) — 60분봉 검색은 이전 자료로 남는다")
+                _spawn(_min5)
             else:
-                th5 = None
                 _step_set("min5", "건너뜀", "bin/min5.py 없음")
+
+            # ⑤ 수급 — 기준일이 달력 날짜면 휴장일에 전 종목을 다시 받으므로 영업일을 먼저 찾는다. 못 찾으면 시세가 끝난 뒤 저장소에서.
+            if kiwoom_ok:
+                def _flow():
+                    day = probe_trading_day(cutoff)
+                    if not day:
+                        _step_set("flow", detail="시세가 끝나길 기다리는 중(마지막 영업일 확인)")
+                        price_done.wait()
+                        day = kw.get("price_ok") and day_of_price()
+                    if not day:
+                        _step_set("flow", "건너뜀", "마지막 영업일을 못 찾음")
+                        return
+                    kw["flow_day"] = day
+                    kw["flow"] = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "flow.py"), "--sleep", KIWOOM_PACE, "update", "--until", day.replace("-", "")], "flow", logf)
+                _spawn(_flow)
+            else:
+                _step_set("flow", "건너뜀", no_key)
+
+            # ⑥ 거래대금(키움 ka10081, 사용자 요청 2026-10-07) — 실패해도 차트는 종가×거래량으로 메우므로 뒤 단계를 막지 않는다
+            if not kiwoom_ok:
+                _step_set("amount", "건너뜀", no_key)
+            elif (bin_dir / "amount.py").exists():
+                def _amount():
+                    rca = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "amount.py"), "--sleep", KIWOOM_PACE, "update", *amount_extra], "amount", logf)
+                    if rca != 0:
+                        _warn(f"⚠ 거래대금 갱신 실패(exit {rca}) — 차트는 종가×거래량 근사로 남는다")
+                _spawn(_amount)
+            else:
+                _step_set("amount", "건너뜀", "bin/amount.py 없음")
+
             frm = (cutoff - timedelta(days=REVISIT_DAYS)).isoformat()
-            rc = _cmd_step([sys.executable, str(bin_dir / "mkt.py"), "update", "--from", frm, "--until", cutoff.isoformat()], "price", logf)
-            if rc != 0:
-                for k in ("marcap", "themes", "flow", "amount", "panel"):
+            rc_price = _cmd_step([sys.executable, str(bin_dir / "mkt.py"), "update", "--from", frm, "--until", cutoff.isoformat()], "price", logf)
+            kw["price_ok"] = rc_price == 0
+            price_done.set()
+            if rc_price != 0:
+                for k in ("marcap", "themes", "panel"):
                     _step_set(k, "건너뜀", "시세 실패")
-                if th5:
-                    th5.join()
-                _set_status(f"✗ 시세 오류 (exit code: {rc}) · 로그 {UPDATE_LOG}", done=True)
+                for th in threads:
+                    th.join()
+                _set_status(f"✗ 시세 오류 (exit code: {rc_price}) · 로그 {UPDATE_LOG}", done=True)
                 return
             _step_set("marcap", "진행", "")
             ok = refresh_marcap(logf)
@@ -647,39 +727,15 @@ def update_data_async():
                 logf.write(f"⚠ 테마 갱신 실패({repr(e)[:60]})\n"); logf.flush()
                 _step_set("themes", "실패", repr(e)[:60])
 
-            day = last_trading_day(core.META / "state.json", cutoff)
+            for th in threads:
+                th.join()
+            day = kw["flow_day"] or day_of_price()
             if not day:
-                if th5:
-                    th5.join()
                 _set_status("✗ 시세 저장소에서 마지막 영업일을 못 찾았습니다", done=True)
                 return
-            if th5:
-                if th5.is_alive():
-                    _step_set("flow", detail="5분봉이 끝나길 기다리는 중(같은 키움 한도)")
-                th5.join()
-                if rc5["rc"] not in (0, None):
-                    logf.write(f"⚠ 5분봉 갱신 실패(exit {rc5['rc']}) — 60분봉 검색은 이전 자료로 남는다\n"); logf.flush()
-            if kiwoom_ok:
-                rc = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "flow.py"), "--sleep", KIWOOM_PACE, "update", "--until", day.replace("-", "")], "flow", logf)
-            else:
-                rc = 0
-                _step_set("flow", "건너뜀", no_key)
-            # ⑥ 거래대금(키움 ka10081, 사용자 요청 2026-10-07) — 실패해도 차트는 종가×거래량으로 메우므로 뒤 단계를 막지 않는다
-            if not kiwoom_ok:
-                _step_set("amount", "건너뜀", no_key)
-            elif (bin_dir / "amount.py").exists():
-                liq_file = STATE_DIR / ".amount_codes"                     # 유동 종목(20일 거래대금 ≥ 기본 하한)만 — 2,556→약 1,200종목, 6분→3분(2026-10-07)
-                try:
-                    liq_file.write_text("\n".join(liquid_codes()), encoding="utf-8")
-                    extra = ["--only-file", str(liq_file)]
-                except Exception as e:                           # noqa: BLE001 — 못 만들면 전 종목
-                    logf.write(f"⚠ 유동 종목 목록 실패({repr(e)[:50]}) — 전 종목으로\n"); logf.flush()
-                    extra = []
-                rca = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "amount.py"), "--sleep", KIWOOM_PACE, "update", *extra], "amount", logf)
-                if rca != 0:
-                    logf.write(f"⚠ 거래대금 갱신 실패(exit {rca}) — 차트는 종가×거래량 근사로 남는다\n"); logf.flush()
-            else:
-                _step_set("amount", "건너뜀", "bin/amount.py 없음")
+            rc = kw["flow"]
+            if rc is None:
+                rc = 1
 
         _step_set("panel", "진행", "")
         invalidate_panel()

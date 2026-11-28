@@ -150,6 +150,7 @@ def run(codes: list[str], update: bool, pace: float, label: str) -> tuple[int, i
     """종목을 차례로 받는다. 요청은 pace 간격으로 **쉬지 않고** 나가고, 받은 것을 gz 로 쓰는 일은 뒷 스레드 하나가 한다
     (쓰기 ≈0.05초/종목이 요청 사이에 끼면 그만큼 느려진다 — 실측 2026-10-06)."""
     st = load_state()
+    fresh = flow.fresh_map(st)                                   # 옛 상태 파일이면 받기 전에 먼저 채운다
     ok = fail = empty = 0
     t0 = time.time()
     with ThreadPoolExecutor(1) as writer:
@@ -169,6 +170,7 @@ def run(codes: list[str], update: bool, pace: float, label: str) -> tuple[int, i
                     pending.append(writer.submit(write, c, d))
                     st["done"][c] = [str(d.t.iloc[0]), str(d.t.iloc[-1]), int(len(d))]
                     ok += 1
+                fresh[c] = flow.final_day()                      # 받은 시각 기준 확정된 날까지 = 다음 update 가 건너뛸 근거
                 if c in st["failed"]:
                     st["failed"].remove(c)
             except Exception as e:                                   # noqa: BLE001
@@ -200,7 +202,12 @@ def cmd_backfill(a) -> None:
 
 def cmd_update(a) -> None:
     codes = [c.strip() for c in a.only.split(",")] if a.only else list(flow.universe().Code)
-    print(f"■ 5분봉 증분 대상 {len(codes):,}종목", flush=True)
+    codes, skipped = flow.split_fresh(codes, load_state(), a.until)
+    note = f" · 이미 최신 {skipped:,}종목 건너뜀(기준일 {a.until})" if skipped else ""
+    print(f"■ 5분봉 증분 대상 {len(codes):,}종목{note}", flush=True)
+    if not codes:
+        print(f"■ 완료 이미 최신 데이터 — 받을 종목 없음(기준일 {a.until})", flush=True)
+        return
     ok, fail, empty = run(codes, True, a.sleep, "min5 update")
     print(f"■ 완료 성공 {ok:,} 봉없음 {empty} 실패 {fail}", flush=True)
 
@@ -229,7 +236,7 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("backfill"); b.add_argument("--only"); b.add_argument("--force", action="store_true")
     b.set_defaults(f=cmd_backfill)
-    u = sub.add_parser("update"); u.add_argument("--only"); u.set_defaults(f=cmd_update)
+    u = sub.add_parser("update"); u.add_argument("--only"); u.add_argument("--until", help="기준일(YYYYMMDD) — 이날까지 확정 자료를 받아 둔 종목은 건너뛴다"); u.set_defaults(f=cmd_update)
     s = sub.add_parser("status"); s.set_defaults(f=cmd_status)
     a = ap.parse_args()
     a.f(a)

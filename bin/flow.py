@@ -198,6 +198,37 @@ def save_state(st: dict) -> None:
     tmp.replace(STATE)
 
 
+FINAL_HOUR = 20   # NXT 애프터마켓이 20:00 에 끝난다 — 그 전에 받은 당일 봉·거래대금은 미완성일 수 있다
+
+
+def final_day(at: datetime | None = None) -> str:
+    """이 시각에 받았다면 확정된 마지막 날짜(YYYYMMDD). 20시 전이면 전날까지."""
+    at = at or datetime.now()
+    d = at.date() if at.hour >= FINAL_HOUR else date.fromordinal(at.date().toordinal() - 1)
+    return d.strftime("%Y%m%d")
+
+
+def fresh_map(st: dict) -> dict:
+    """amount·min5 상태의 종목별 「확정 자료를 이 날짜까지 받아 둠」(YYYYMMDD). 이 날짜 ≥ 기준일이면 update 가 건너뛴다.
+    이 칸이 없는 옛 상태 파일은 마지막 실행 시각으로 한 번 채운다(그때까지는 매 실행 전 종목을 받았다)."""
+    if "fresh" not in st:
+        try:
+            fin = final_day(datetime.fromisoformat(st["last_run"]))
+        except (KeyError, TypeError, ValueError):
+            fin = ""
+        st["fresh"] = {c: fin for c in [*st.get("done", {}), *st.get("empty", [])]} if fin else {}
+    return st["fresh"]
+
+
+def split_fresh(codes: list[str], st: dict, until: str | None) -> tuple[list[str], int]:
+    """(받을 종목, 이미 최신이라 건너뛴 수). until 이 없으면 전부 받는다."""
+    if not until:
+        return codes, 0
+    fresh = fresh_map(st)
+    todo = [c for c in codes if fresh.get(c, "") < until]
+    return todo, len(codes) - len(todo)
+
+
 def universe() -> pd.DataFrame:
     if not UNIVERSE.exists():
         sys.exit(f"유니버스 없음: {UNIVERSE}")

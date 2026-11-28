@@ -654,22 +654,32 @@ def update_data_async():
                 with _LOG_LOCK:
                     logf.write(msg + "\n"); logf.flush()
 
-            # ⑥ 거래대금 범위는 시세 파일이 바뀌기 전에 정한다 — 유동 종목(20일 거래대금 ≥ 기본 하한)만, 2,556→약 1,200종목(2026-10-07)
-            amount_extra: list[str] = []
-            if kiwoom_ok and (bin_dir / "amount.py").exists():
-                liq_file = STATE_DIR / ".amount_codes"
-                try:
-                    liq_file.write_text("\n".join(liquid_codes()), encoding="utf-8")
-                    amount_extra = ["--only-file", str(liq_file)]
-                except Exception as e:                           # noqa: BLE001 — 못 만들면 전 종목
-                    _warn(f"⚠ 유동 종목 목록 실패({repr(e)[:50]}) — 전 종목으로")
+            # ⑥ 거래대금은 전 종목(2026-11-28 사용자 요청 — 하루 한 번 돌리니 시간 괜찮음). 옛 유동 종목만 수집(10-07~)은 폐지.
+
+            # 마지막 영업일은 수급·5분봉·거래대금이 같이 쓴다 — 한 번만 찾는다. 기준일까지 받아 둔 종목은 각 수집기가 건너뛴다(2026-11-28).
+            _day_lock, _day = threading.Lock(), {}
+
+            def trade_day(key: str) -> str | None:
+                with _day_lock:
+                    if "v" not in _day:
+                        day = probe_trading_day(cutoff)
+                        if not day:
+                            _step_set(key, detail="시세가 끝나길 기다리는 중(마지막 영업일 확인)")
+                            price_done.wait()
+                            day = kw.get("price_ok") and day_of_price()
+                        _day["v"] = day or None
+                    return _day["v"]
+
+            def until_arg(key: str) -> list[str]:
+                day = trade_day(key)
+                return ["--until", day.replace("-", "")] if day else []      # 못 찾으면 예전처럼 전 종목
 
             # ② 5분봉 — 실패해도 시세·수급 결과는 유효
             if not kiwoom_ok:
                 _step_set("min5", "건너뜀", no_key)
             elif (bin_dir / "min5.py").exists():
                 def _min5():
-                    rc5 = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "min5.py"), "--sleep", KIWOOM_PACE, "update"], "min5", logf)
+                    rc5 = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "min5.py"), "--sleep", KIWOOM_PACE, "update", *until_arg("min5")], "min5", logf)
                     if rc5 != 0:
                         _warn(f"⚠ 5분봉 갱신 실패(exit {rc5}) — 60분봉 검색은 이전 자료로 남는다")
                 _spawn(_min5)
@@ -679,11 +689,7 @@ def update_data_async():
             # ⑤ 수급 — 기준일이 달력 날짜면 휴장일에 전 종목을 다시 받으므로 영업일을 먼저 찾는다. 못 찾으면 시세가 끝난 뒤 저장소에서.
             if kiwoom_ok:
                 def _flow():
-                    day = probe_trading_day(cutoff)
-                    if not day:
-                        _step_set("flow", detail="시세가 끝나길 기다리는 중(마지막 영업일 확인)")
-                        price_done.wait()
-                        day = kw.get("price_ok") and day_of_price()
+                    day = trade_day("flow")
                     if not day:
                         _step_set("flow", "건너뜀", "마지막 영업일을 못 찾음")
                         return
@@ -698,7 +704,7 @@ def update_data_async():
                 _step_set("amount", "건너뜀", no_key)
             elif (bin_dir / "amount.py").exists():
                 def _amount():
-                    rca = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "amount.py"), "--sleep", KIWOOM_PACE, "update", *amount_extra], "amount", logf)
+                    rca = _cmd_step([str(FLOW_PYTHON), str(bin_dir / "amount.py"), "--sleep", KIWOOM_PACE, "update", *until_arg("amount")], "amount", logf)
                     if rca != 0:
                         _warn(f"⚠ 거래대금 갱신 실패(exit {rca}) — 차트는 종가×거래량 근사로 남는다")
                 _spawn(_amount)
@@ -2435,11 +2441,6 @@ def picks_action(form: dict) -> tuple[str, str]:
     return back, "알 수 없는 요청입니다."
 
 
-def liquid_codes() -> list[str]:
-    """지금 패널 마지막 날 기준 유동 종목(20일 거래대금 ≥ 기본 하한) 코드 — 거래대금 증분 수집 범위."""
-    p = panel()
-    last = p[p.dt == p.dt.max()]
-    return sorted(last[last.val20 >= VALIDATED["minval"] * 1e8].Code.astype(str).unique().tolist())
 
 
 def top3_run(send_tg: bool = False, last_stored: bool = False) -> tuple[str, str]:

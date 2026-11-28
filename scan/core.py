@@ -737,7 +737,8 @@ def universe() -> pd.DataFrame:
 # 봉 단위(사용자 요청 2026-10-06 "검색식을 60분봉으로도"): d 일봉(저장 시세) · w 주봉(일봉을 금요일 마감으로 합침) · h 60분봉(raw/min5 5분봉을 합침, 약 1년).
 TFS = {"d": "일봉", "w": "주봉", "h": "60분봉"}
 TF_BARS_PER_DAY = {"d": 1.0, "w": 0.2, "h": 7.0}     # 하루에 봉 몇 개 — 거래대금 하한(20봉 평균)을 '하루치'로 맞추는 데 쓴다
-TF_MIN_ROWS = {"d": PANEL_MIN_ROWS if "PANEL_MIN_ROWS" in globals() else 300, "w": 120, "h": 300}
+PANEL_MIN_ROWS = 300       # 이보다 짧은 종목은 패널에 넣지 않는다(지표가 안 채워진다) — TF_MIN_ROWS 보다 먼저 정의해야 한다
+TF_MIN_ROWS = {"d": PANEL_MIN_ROWS, "w": 120, "h": 300}
 MIN5 = ROOT / "raw" / "min5"
 SESSION = ("0900", "1530")                            # 정규장(5분봉 시작 시각 기준 09:00 ≤ t < 15:30)
 
@@ -1117,8 +1118,6 @@ def slim_for_app(d: pd.DataFrame) -> pd.DataFrame:
             d.pop(c)
     return d
 
-
-PANEL_MIN_ROWS = 300       # 이보다 짧은 종목은 패널에 넣지 않는다(지표가 안 채워진다)
 
 
 def read_price(code: str) -> pd.DataFrame | None:
